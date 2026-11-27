@@ -6,8 +6,8 @@ Se você identificar uma falha de segurança neste repositório, não abra uma i
 
 ## Escopo coberto pelo projeto
 
-- Autenticação de usuários, derivação de senhas (`PBKDF2-HMAC-SHA256`) e bloqueio contra força bruta (`auth.py`).
-- Validação de sessão e autorização no servidor antes de leituras, gravações e ações administrativas (`auth.py` e `real_data.py`).
-- Serviço local de cookie `HttpOnly` e validação de origem (`session_bridge.py`).
-- Prevenção de injeção de fórmulas na exportação de relatórios Excel (`real_data.py`).
+- Autenticação de usuários, derivação de senhas (`PBKDF2-HMAC-SHA256`), semáforo contra exaustão de CPU, throttling progressivo e aprovação administrativa de cadastros (`auth.py`).
+- Validação de sessão e autorização por perfil no servidor antes de leituras, gravações, recomposição de pontas e ações administrativas (`auth.py` e `real_data.py`).
+- Gestão de sessão via cookie same-origin (`SameSite=Strict`, `Secure` sob HTTPS) com expiração por inatividade (`session_bridge.py`).
+- Prevenção de CSV/Excel Formula Injection (CWE-1236) na exportação de relatórios Excel (`real_data.py`).
 - Isolamento de dados sintéticos sem exposição de credenciais ou infraestrutura privada.

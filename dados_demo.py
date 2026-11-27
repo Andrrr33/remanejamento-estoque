@@ -1,4 +1,4 @@
-"""Massa sintética de produtos, estoques, vendas e transferências."""
+"""Massa sintética de produtos, estoques, vendas, solicitações e transferências fiscais."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -110,13 +110,83 @@ def data_base() -> datetime:
         return datetime.fromisoformat(valor)
 
 
+def _registros_demonstracao(inicio: datetime) -> list[dict[str, object]]:
+    """Gera histórico determinístico multi-mês para demonstrar gráficos e KPIs da Auditoria."""
+    df_prod = produtos()
+    rotas = [
+        (1, 2),
+        (1, 3),
+        (2, 4),
+        (3, 2),
+        (4, 1),
+        (1, 4),
+        (2, 3),
+        (3, 1),
+    ]
+    motivos = [
+        "Concentração de Estoque",
+        "Manual",
+        "Distribuição (EM TESTE)",
+        "Concentração de Pontas de Grade",
+    ]
+    usuarios = ["ADMINDEMO", "COMPRASDEMO"]
+    # Espalha solicitações nos últimos ~115 dias (4 meses) para enriquecer a evolução mensal
+    deslocamentos_dias = [
+        1, 2, 3, 5, 6, 8, 10, 12, 15, 18, 21, 24,
+        28, 33, 38, 42, 46, 50, 55, 60, 64, 68, 72, 76,
+        80, 84, 88, 92, 96, 100, 104, 108, 112, 115, 4, 9,
+    ]
+    registros: list[dict[str, object]] = []
+    total_prods = len(df_prod)
+    for i, dias in enumerate(deslocamentos_dias):
+        prod = df_prod.iloc[(i * 3) % total_prods]
+        origem, destino = rotas[i % len(rotas)]
+        qtd_sol = 2 + (i % 5)
+        usuario = usuarios[i % len(usuarios)]
+        motivo = motivos[i % len(motivos)]
+        dt_sug = inicio - timedelta(days=dias)
+        # 0: Não realizado (pendente/ignorado), 1..2: Realizado, 3: Parcial
+        padrao_atend = i % 4
+        if padrao_atend == 0:
+            qtd_real = 0
+            status = "PENDENTE"
+            leadtime = None
+        elif padrao_atend == 3:
+            qtd_real = max(1, qtd_sol - 1)
+            status = "CONCLUIDO"
+            leadtime = 1 + (i % 4)
+        else:
+            qtd_real = qtd_sol
+            status = "CONCLUIDO"
+            leadtime = 1 + (i % 3)
+
+        registros.append(
+            {
+                "idx": i,
+                "Data_sugestao": dt_sug,
+                "Execucao_ID": usuario,
+                "SKU": prod.SKU,
+                "Prod_pai": prod.Prod_pai,
+                "Cor": prod.Cor,
+                "Filial_origem_ID": origem,
+                "Filial_destino_ID": destino,
+                "Quantidade_sugerida": qtd_sol,
+                "Status": status,
+                "Observacoes": f"{usuario} | {motivo}",
+                "Quantidade_realizada": qtd_real,
+                "Leadtime": leadtime,
+                "Numero_NF": f"NF-{104200 + i}" if qtd_real > 0 else None,
+            }
+        )
+    return registros
+
+
 def preparar_solicitacoes() -> None:
     inicio = data_base()
     with conectar() as db:
         if db.execute("SELECT 1 FROM metadados WHERE chave = 'seed_solicitacoes'").fetchone():
             return
-        for i, prod in produtos().head(12).iterrows():
-            status = "PENDENTE" if i % 3 == 0 else "CONCLUIDO"
+        for reg in _registros_demonstracao(inicio):
             db.execute(
                 """
                 INSERT INTO solicitacoes (
@@ -126,16 +196,16 @@ def preparar_solicitacoes() -> None:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    (inicio - timedelta(days=i % 15 + 1)).isoformat(),
-                    f"DEMO-{i:03}",
-                    prod.SKU,
-                    prod.Prod_pai,
-                    prod.Cor,
-                    1,
-                    2,
-                    2 + i % 3,
-                    status,
-                    "Exemplo demonstrativo",
+                    reg["Data_sugestao"].isoformat(),
+                    reg["Execucao_ID"],
+                    reg["SKU"],
+                    reg["Prod_pai"],
+                    reg["Cor"],
+                    reg["Filial_origem_ID"],
+                    reg["Filial_destino_ID"],
+                    reg["Quantidade_sugerida"],
+                    reg["Status"],
+                    reg["Observacoes"],
                 ),
             )
         db.execute("INSERT INTO metadados VALUES ('seed_solicitacoes', '1')")
@@ -144,15 +214,16 @@ def preparar_solicitacoes() -> None:
 def realizadas() -> pd.DataFrame:
     rows: list[dict[str, object]] = []
     inicio = data_base()
-    for i, prod in produtos().head(12).iterrows():
-        if i % 3:
+    for reg in _registros_demonstracao(inicio):
+        if int(reg["Quantidade_realizada"]) > 0 and reg["Leadtime"] is not None:
             rows.append(
                 {
-                    "Data_emissao": inicio - timedelta(days=i % 15),
-                    "SKU": prod.SKU,
-                    "Filial_origem_ID": 1,
-                    "Filial_destino_ID": 2,
-                    "Quantidade_realizada": 2 + i % 3 - (1 if i % 3 == 2 else 0),
+                    "Data_emissao": reg["Data_sugestao"] + timedelta(days=int(reg["Leadtime"])),
+                    "Numero_NF": reg["Numero_NF"],
+                    "SKU": reg["SKU"],
+                    "Filial_origem_ID": reg["Filial_origem_ID"],
+                    "Filial_destino_ID": reg["Filial_destino_ID"],
+                    "Quantidade_realizada": int(reg["Quantidade_realizada"]),
                 }
             )
     return pd.DataFrame(rows)

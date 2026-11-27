@@ -2,46 +2,63 @@
 Remanejamento de Estoque: Painel Executivo v3.
 Interface Streamlit para planejamento, recomposição de grade e auditoria de transferências.
 """
+from __future__ import annotations
 
 from datetime import datetime
 from functools import partial
 from html import escape
+import json
+import logging
 from pathlib import Path
+import re
+import time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
 
+from auditoria import mostrar_auditoria, resumir_pendencias_auditoria
 from auth import (
-    autenticar,
-    cadastrar,
+    MIN_SENHA_LEN,
+    ThrottleError,
+    aprovar_cadastro,
+    autenticar_painel,
+    cadastros_pendentes,
     cancelar_recuperacao,
     criar_sessao,
     emitir_senha_temporaria,
+    exigir_sessao_ativa,
     marcar_guia_visto,
     recuperacoes_pendentes,
+    recusar_cadastro,
+    registrar_evento_seguranca,
     revogar_sessao,
+    solicitar_cadastro,
     solicitar_recuperacao,
+    tocar_sessao,
     trocar_senha,
     validar_sessao,
-)
-from calculos import (
-    calcular_concentracao_pontas,
-    calcular_distribuicao_cadenciada,
-    gerar_transferencia_concentracao,
 )
 from guia import VERSAO_GUIA, etapas_para
 from real_data import (
     READ_ONLY,
-    auditar_sugestoes,
     buscar_grade_unificada,
+    calcular_concentracao_pontas,
+    calcular_distribuicao_cadenciada,
+    candidatos_busca_catalogo,
     carregar_dados_do_banco,
     carregar_dados_para_editor,
+    carregar_estoque_relatorio,
     carregar_solicitacoes_relatorio,
     gerar_relatorio_excel,
+    gerar_transferencia_concentracao,
     gravar_novas_solicitacoes,
+    obter_ultima_atualizacao_banco,
+    opcoes_produtos,
 )
 from session_bridge import COOKIE, acompanhar_navegador, ensure_bridge
+
+logger_app = logging.getLogger("portfolio.app")
 
 st.set_page_config(
     page_title="Remanejamento · Operações",
@@ -50,9 +67,71 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-css = Path(__file__).parent / "antigravity.css"
-if css.exists():
-    st.markdown(f"<style>{css.read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
+_CSS_NAME_RE = re.compile(r"[A-Za-z0-9._-]+\.css\Z", re.ASCII)
+
+
+@st.cache_resource(show_spinner=False)
+def _carregar_recursos_css() -> tuple[str, list[str]]:
+    blocos_css: list[str] = []
+    nomes_lazy: list[str] = []
+    css_local = Path(__file__).parent / "antigravity.css"
+    if css_local.exists():
+        blocos_css.append(css_local.read_text(encoding="utf-8"))
+    st_css_dir = Path(st.__file__).parent / "static" / "static" / "css"
+    if st_css_dir.exists():
+        for arq in sorted(st_css_dir.glob("*.css")):
+            if not arq.name.startswith("index.") and _CSS_NAME_RE.fullmatch(arq.name):
+                blocos_css.append(arq.read_text(encoding="utf-8"))
+                nomes_lazy.append(arq.name)
+    return "\n".join(blocos_css), nomes_lazy
+
+
+css_combinado, css_lazy_nomes = _carregar_recursos_css()
+if css_combinado:
+    st.markdown(f"<style>{css_combinado}</style>", unsafe_allow_html=True)
+
+st.html(
+    f"""
+    <style>
+    div[data-testid="stHtml"]:has(#vite-css-preload-guard) {{
+        display: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        height: 0 !important;
+    }}
+    </style>
+    <script id="vite-css-preload-guard">
+    (function() {{
+        if (!window._vitePreloadGuardBound) {{
+            window._vitePreloadGuardBound = true;
+            window.addEventListener("vite:preloadError", function(event) {{
+                event.preventDefault();
+            }});
+        }}
+        var cssFiles = {json.dumps(css_lazy_nomes)};
+        cssFiles.forEach(function(name) {{
+            var href = new URL("/static/css/" + name, window.location.origin).href;
+            var exists = false;
+            var links = document.getElementsByTagName("link");
+            for (var i = 0; i < links.length; i++) {{
+                if (links[i].href === href && links[i].rel === "stylesheet") {{
+                    exists = true;
+                    break;
+                }}
+            }}
+            if (!exists) {{
+                var link = document.createElement("link");
+                link.rel = "stylesheet";
+                link.crossOrigin = "";
+                link.href = href;
+                document.head.appendChild(link);
+            }}
+        }});
+    }})();
+    </script>
+    """,
+    unsafe_allow_javascript=True,
+)
 
 ensure_bridge()
 for chave, padrao in {
@@ -72,7 +151,23 @@ for chave, padrao in {
     if chave not in st.session_state:
         st.session_state[chave] = padrao
 
-if not st.session_state["auth_token"]:
+
+def _encerrar_sessao_segura() -> None:
+    """Revoga a sessão no banco e limpa estado/cookie local."""
+    token_atual = st.session_state.get("auth_token")
+    try:
+        if token_atual:
+            revogar_sessao(token_atual)
+    except Exception:
+        logger_app.exception("Falha ao revogar sessão durante desconexão.")
+    finally:
+        st.session_state.clear()
+        st.session_state["_forcar_limpeza_cookie"] = True
+
+
+forcar_limpeza_cookie = bool(st.session_state.pop("_forcar_limpeza_cookie", False))
+
+if not st.session_state["auth_token"] and not forcar_limpeza_cookie:
     token_cookie = st.context.cookies.get(COOKIE)
     if token_cookie:
         try:
@@ -86,15 +181,47 @@ if not st.session_state["auth_token"]:
             st.session_state["versao_senha"] = conta["versao_senha"]
 
 conta = None
-if st.session_state["auth_token"]:
+
+
+def _renovar_atividade_sessao() -> None:
+    """Renova a atividade da sessão no banco no máximo a cada 45s de uso real."""
+    token = st.session_state.get("auth_token")
+    if not token:
+        return
+    agora = time.monotonic()
+    if (agora - st.session_state.get("_ultimo_touch_ts", 0.0)) < 45:
+        return
     try:
-        conta = validar_sessao(st.session_state["auth_token"])
+        ativa = tocar_sessao(token)
     except Exception:
-        st.error("Não foi possível validar sua sessão no banco local.")
-        st.stop()
-    if not conta:
+        return
+    if not ativa:
         st.session_state.clear()
-        st.rerun()
+        st.session_state["_forcar_limpeza_cookie"] = True
+        st.rerun(scope="app")
+    st.session_state["_ultimo_touch_ts"] = agora
+
+
+if st.session_state["auth_token"]:
+    agora_ts = time.monotonic()
+    conta_cache = st.session_state.get("_conta_cache")
+    ultima_validacao = st.session_state.get("_ultima_validacao_ts", 0.0)
+    if conta_cache and (agora_ts - ultima_validacao) < 15:
+        conta = conta_cache
+    else:
+        try:
+            conta = validar_sessao(st.session_state["auth_token"])
+        except Exception:
+            st.error("Não foi possível validar sua sessão no banco local.")
+            st.stop()
+        if not conta:
+            st.session_state.clear()
+            st.session_state["_forcar_limpeza_cookie"] = True
+            st.rerun()
+        st.session_state["_conta_cache"] = conta
+        st.session_state["_ultima_validacao_ts"] = agora_ts
+
+    _renovar_atividade_sessao()
     st.session_state["usuario_id"] = conta["id"]
     st.session_state["versao_senha"] = conta["versao_senha"]
     st.session_state["usuario_nome"] = conta["username"]
@@ -108,22 +235,41 @@ resultado_cookie = acompanhar_navegador(
     action="set"
     if st.session_state["cookie_pending"]
     else ("watch" if st.session_state["auth_token"] else "clear"),
-    token=st.session_state["auth_token"] if st.session_state["cookie_pending"] else None,
+    token=st.session_state["auth_token"] if st.session_state["auth_token"] else None,
     logged_in=bool(st.session_state["auth_token"]),
 )
 if resultado_cookie.cookie_ready in (True, False):
     st.session_state["cookie_pending"] = False
 if resultado_cookie.expired:
     st.session_state.clear()
+    st.session_state["_forcar_limpeza_cookie"] = True
     st.rerun()
 
 
-@st.fragment(run_every="10s")
+@st.cache_data(ttl=60, show_spinner=False)
+def _listar_cadastros_pendentes(admin_id: int):
+    return cadastros_pendentes(admin_id)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _listar_recuperacoes_pendentes(admin_id: int):
+    return recuperacoes_pendentes(admin_id)
+
+
+@st.fragment(run_every="60s")
 def verificar_ociosidade():
     token = st.session_state.get("auth_token")
-    if token and not validar_sessao(token):
+    if not token:
+        return
+    if (time.monotonic() - st.session_state.get("_ultima_validacao_ts", 0.0)) < 55:
+        return
+    conta_atual = validar_sessao(token)
+    if not conta_atual:
         st.session_state.clear()
+        st.session_state["_forcar_limpeza_cookie"] = True
         st.rerun(scope="app")
+    st.session_state["_conta_cache"] = conta_atual
+    st.session_state["_ultima_validacao_ts"] = time.monotonic()
 
 
 if st.session_state["auth_token"]:
@@ -155,80 +301,115 @@ if not st.session_state["usuario_id"]:
     _, coluna_login, _ = st.columns([1, 1.4, 1])
     with coluna_login:
         st.caption("Contas locais de demonstração: ADMINDEMO ou COMPRASDEMO (senha inicial: Portfolio2026!).")
-        aba_entrar, aba_cadastro, aba_recuperar = st.tabs(["Entrar", "Criar conta", "Esqueci a senha"])
+        aba_entrar, aba_cadastro, aba_recuperar = st.tabs(
+            ["Entrar", "Solicitar cadastro", "Esqueci a senha"]
+        )
         with aba_entrar:
             with st.form("form_entrar", enter_to_submit=False):
-                usuario = st.text_input("Nome de usuário", autocomplete="username")
-                senha = st.text_input("Senha", type="password", autocomplete="current-password")
+                usuario = st.text_input("Nome de usuário", max_chars=32, autocomplete="username")
+                senha = st.text_input("Senha", type="password", max_chars=128, autocomplete="current-password")
                 entrar = st.form_submit_button("Acessar painel", type="primary", width="stretch")
             if entrar:
                 try:
-                    conta = autenticar(usuario, senha)
+                    conta_login, status_login, espera_seg = autenticar_painel(usuario, senha)
+                except ThrottleError as erro_thr:
+                    st.warning(str(erro_thr))
                 except Exception:
                     st.error("Não foi possível acessar o banco local. Tente novamente.")
                 else:
-                    if not conta:
-                        st.error("Usuário ou senha inválidos. Se necessário, solicite a recuperação.")
+                    if status_login == "ok" and conta_login:
+                        _iniciar_sessao_conta(conta_login)
+                    elif status_login == "pendente":
+                        st.warning(
+                            "Sua solicitação de cadastro ainda aguarda aprovação de um administrador."
+                        )
+                    elif status_login == "aguarde":
+                        st.warning(
+                            f"Muitas tentativas recentes. Aguarde {espera_seg}s antes de tentar novamente."
+                        )
                     else:
-                        _iniciar_sessao_conta(conta)
+                        st.error("Usuário ou senha inválidos. Se necessário, solicite a recuperação.")
 
             st.caption("Acesso rápido para demonstração:")
             col_demo_admin, col_demo_compras = st.columns(2)
             with col_demo_admin:
                 if st.button("Entrar como Admin", key="btn_demo_admin", width="stretch"):
-                    conta_demo = autenticar("ADMINDEMO", "Portfolio2026!")
-                    if conta_demo:
+                    conta_demo, status_demo, _ = autenticar_painel("ADMINDEMO", "Portfolio2026!")
+                    if status_demo == "ok" and conta_demo:
                         _iniciar_sessao_conta(conta_demo)
                     else:
                         st.info("A senha padrão de ADMINDEMO foi alterada. Use o formulário acima.")
             with col_demo_compras:
                 if st.button("Entrar como Compras", key="btn_demo_compras", width="stretch"):
-                    conta_demo = autenticar("COMPRASDEMO", "Portfolio2026!")
-                    if conta_demo:
+                    conta_demo, status_demo, _ = autenticar_painel("COMPRASDEMO", "Portfolio2026!")
+                    if status_demo == "ok" and conta_demo:
                         _iniciar_sessao_conta(conta_demo)
                     else:
                         st.info("A senha padrão de COMPRASDEMO foi alterada. Use o formulário acima.")
 
         with aba_cadastro:
-            st.caption("Use de 3 a 32 letras sem acento ou números. A senha pode conter espaços e símbolos.")
+            st.caption(
+                "Solicite seu acesso informando seus dados. Um administrador (como ADMINDEMO) "
+                "aprova ou recusa o pedido diretamente na barra lateral."
+            )
             with st.form("form_cadastro", enter_to_submit=False):
-                novo_usuario = st.text_input("Escolha seu nome de usuário", autocomplete="username")
+                nome_solicitante = st.text_input(
+                    "Seu nome completo e filial/setor",
+                    max_chars=100,
+                    placeholder="Ex.: Maria Silva — Matriz / Compras",
+                )
+                novo_usuario = st.text_input(
+                    "Escolha seu nome de usuário", max_chars=32, autocomplete="username"
+                )
                 nova_senha = st.text_input(
-                    "Crie uma senha (mínimo 12 caracteres)",
+                    f"Crie uma senha (mínimo {MIN_SENHA_LEN} caracteres, letras e números)",
                     type="password",
+                    max_chars=128,
                     autocomplete="new-password",
                 )
                 confirmar = st.text_input(
                     "Confirme a senha",
                     type="password",
+                    max_chars=128,
                     autocomplete="new-password",
                 )
-                criar = st.form_submit_button("Criar conta", type="primary", width="stretch")
+                criar = st.form_submit_button(
+                    "Enviar solicitação de cadastro", type="primary", width="stretch"
+                )
             if criar:
                 if nova_senha != confirmar:
                     st.error("As senhas não conferem.")
                 else:
                     try:
-                        cadastrar(novo_usuario, nova_senha)
+                        solicitar_cadastro(novo_usuario, nome_solicitante, nova_senha)
+                    except ThrottleError as erro_thr:
+                        st.warning(str(erro_thr))
                     except ValueError as erro:
                         st.error(str(erro))
                     except Exception:
-                        st.error("Não foi possível criar a conta no banco local.")
+                        st.error("Não foi possível registrar sua solicitação no banco local.")
                     else:
-                        st.success("Conta criada. Entre com seu nome de usuário e senha.")
+                        _listar_cadastros_pendentes.clear()
+                        st.success(
+                            "Solicitação enviada! Entre como ADMINDEMO para aprovar na barra lateral."
+                        )
+
         with aba_recuperar:
             st.caption(
                 "Informe seu nome de usuário. Um administrador precisará confirmar sua identidade e liberar uma senha temporária."
             )
             with st.form("form_recuperar"):
-                recuperar_usuario = st.text_input("Nome de usuário para recuperar")
+                recuperar_usuario = st.text_input("Nome de usuário para recuperar", max_chars=32)
                 solicitar = st.form_submit_button("Solicitar recuperação", width="stretch")
             if solicitar:
                 try:
                     solicitar_recuperacao(recuperar_usuario)
+                except ThrottleError as erro_thr:
+                    st.warning(str(erro_thr))
                 except Exception:
                     st.error("Não foi possível registrar o pedido agora.")
                 else:
+                    _listar_recuperacoes_pendentes.clear()
                     st.info("Se a conta existir, o pedido ficará disponível para um administrador.")
     st.stop()
 
@@ -236,9 +417,13 @@ if conta["trocar_senha"]:
     st.subheader("Defina uma nova senha")
     st.write("Sua conta está usando uma senha temporária. Troque-a antes de acessar o painel.")
     with st.form("form_troca_obrigatoria", enter_to_submit=False):
-        senha_atual = st.text_input("Senha atual ou temporária", type="password")
-        nova_senha = st.text_input("Nova senha (mínimo 12 caracteres)", type="password")
-        confirmar = st.text_input("Confirme a nova senha", type="password")
+        senha_atual = st.text_input("Senha atual ou temporária", type="password", max_chars=128)
+        nova_senha = st.text_input(
+            f"Nova senha (mínimo {MIN_SENHA_LEN} caracteres, letras e números)",
+            type="password",
+            max_chars=128,
+        )
+        confirmar = st.text_input("Confirme a nova senha", type="password", max_chars=128)
         salvar = st.form_submit_button("Salvar nova senha", type="primary")
     if salvar:
         if nova_senha != confirmar:
@@ -258,16 +443,16 @@ if conta["trocar_senha"]:
                         st.session_state["usuario_id"], st.session_state["versao_senha"]
                     )
                     st.session_state["cookie_pending"] = True
+                    st.session_state.pop("_conta_cache", None)
                     st.rerun()
                 else:
                     st.error("Senha atual incorreta.")
     if st.button("Desconectar", key="sair_troca_senha"):
-        revogar_sessao(st.session_state["auth_token"])
-        st.session_state.clear()
+        _encerrar_sessao_segura()
         st.rerun()
     st.stop()
 
-df_sugestoes, df_reais, df_produtos, df_filiais, df_kpis_base = carregar_dados_do_banco()
+df_sugestoes, df_reais, df_produtos, df_filiais, _ = carregar_dados_do_banco()
 if df_filiais.empty:
     st.error("Não foi possível carregar as filiais do banco. Verifique a conexão e atualize a página.")
     st.stop()
@@ -280,16 +465,77 @@ def filial_id(nome: str) -> int:
     return id_por_nome[nome]
 
 
-def bytes_relatorio_periodo(data_inicial, data_final, token, kpis, filiais):
-    conta_atual = validar_sessao(token)
-    if not conta_atual or conta_atual["perfil"] != "admin":
-        raise PermissionError("Somente administradores podem baixar este relatório.")
+def bytes_relatorio_periodo(data_inicial, data_final, token, filiais):
+    conta_atual = exigir_sessao_ativa(token, exigir_admin=True)
     solicitacoes = carregar_solicitacoes_relatorio(data_inicial, data_final)
-    return gerar_relatorio_excel(solicitacoes, kpis, filiais).getvalue()
+    kpis = carregar_estoque_relatorio()
+    conteudo = gerar_relatorio_excel(solicitacoes, kpis, filiais).getvalue()
+    registrar_evento_seguranca(
+        "RELATORIO_EXPORTADO",
+        username=conta_atual["username"],
+        usuario_id=conta_atual["id"],
+        detalhe=f"{data_inicial.isoformat()}..{data_final.isoformat()}",
+    )
+    return conteudo
+
+
+def buscar_sugestoes_catalogo(termo: str, max_sugestoes: int = 5, ja_selecionados=None):
+    if not termo or len(str(termo).strip()) < 3:
+        return []
+    termo_limpo = str(termo).strip()[:80].lower()
+    ja_sel = set(ja_selecionados or [])
+    candidatos = candidatos_busca_catalogo(termo_limpo, max_sugestoes + len(ja_sel))
+    sugestoes = []
+    for cand in candidatos:
+        cod = cand["codigo"]
+        if cod in ja_sel:
+            continue
+        desc_limpa = re.sub(r"^\d+\s*[-_]\s*", "", cand["descricao"])
+        marca = cand["marca"]
+        label_curto = f"{cod} — {desc_limpa[:32]}" + (f" ({marca})" if marca else "")
+        sugestoes.append(
+            {
+                "codigo": cod,
+                "descricao": desc_limpa,
+                "marca": marca,
+                "label": label_curto,
+            }
+        )
+        if len(sugestoes) >= max_sugestoes:
+            break
+    return sugestoes
+
+
+def adicionar_modelo_catalogo(codigo: str, label: str | None = None) -> None:
+    codigo_str = str(codigo).strip()
+    if "modelos_selecionados" not in st.session_state:
+        st.session_state["modelos_selecionados"] = []
+    if not any(item["codigo"] == codigo_str for item in st.session_state["modelos_selecionados"]):
+        st.session_state["modelos_selecionados"].append(
+            {"codigo": codigo_str, "label": label or codigo_str}
+        )
+    st.session_state.pop("pills_modelos_catalogo", None)
+    st.session_state["busca_catalogo"] = ""
+
+
+def limpar_busca_catalogo() -> None:
+    st.session_state["df_catalogo"] = pd.DataFrame()
+    st.session_state["modelos_selecionados"] = []
+    st.session_state["busca_catalogo"] = ""
+    st.session_state.pop("pills_modelos_catalogo", None)
+    st.session_state["filtros_pesquisados"] = None
+    st.session_state["chave_editor"] += 1
+
+
+def limpar_selecao_modelos() -> None:
+    st.session_state["modelos_selecionados"] = []
+    st.session_state["df_catalogo"] = pd.DataFrame()
+    st.session_state.pop("pills_modelos_catalogo", None)
+    st.session_state["filtros_pesquisados"] = None
+    st.session_state["chave_editor"] += 1
 
 
 def definir_selecao_catalogo(selecionar: bool) -> None:
-    """Atualiza a coluna de seleção e reinicia o editor com o novo valor."""
     catalogo = st.session_state["df_catalogo"].copy()
     if catalogo.empty:
         return
@@ -302,12 +548,14 @@ def definir_selecao_catalogo(selecionar: bool) -> None:
     st.session_state["chave_editor"] += 1
 
 
-def registrar_solicitacoes(sugestoes):
-    """Registra o plano de transferências no banco local."""
+def registrar_solicitacoes(sugestoes) -> None:
     with st.spinner("Registrando solicitações..."):
         try:
             n, ignorados = gravar_novas_solicitacoes(
-                sugestoes, st.session_state["usuario_nome"], df_produtos
+                sugestoes,
+                st.session_state["usuario_nome"],
+                df_produtos,
+                token=st.session_state.get("auth_token"),
             )
         except Exception as erro:
             st.error(f"Não foi possível registrar: {erro}")
@@ -381,6 +629,11 @@ def dialog_confirmar(sugestoes):
 
 @st.dialog("Confirmar transferência de pontas")
 def dialog_pontas(sugestoes):
+    try:
+        exigir_sessao_ativa(st.session_state.get("auth_token"), exigir_admin=True)
+    except PermissionError as erro_perm:
+        st.error(str(erro_perm))
+        return
     total = sum(i["Quantidade"] for i in sugestoes)
     st.write(f"Serão registradas {len(sugestoes)} transferências de pontas, com {total} peças entre as filiais.")
     if READ_ONLY:
@@ -392,7 +645,11 @@ def dialog_pontas(sugestoes):
             with st.spinner("Registrando transferências..."):
                 try:
                     n, ignorados = gravar_novas_solicitacoes(
-                        sugestoes, st.session_state["usuario_nome"], df_produtos, pontas=True
+                        sugestoes,
+                        st.session_state["usuario_nome"],
+                        df_produtos,
+                        pontas=True,
+                        token=st.session_state.get("auth_token"),
                     )
                 except Exception as erro:
                     st.error(f"Não foi possível registrar: {erro}")
@@ -408,6 +665,14 @@ def dialog_pontas(sugestoes):
 
 perfil = "Admin" if st.session_state["tipo_acesso"] == "admin" else "Compras"
 nome = escape(st.session_state["usuario_nome"].title())
+ultima_att = obter_ultima_atualizacao_banco()
+texto_status_banco = (
+    f"Dados sintéticos · {ultima_att:%d/%m/%Y} às {ultima_att:%H:%M}"
+    if isinstance(ultima_att, datetime)
+    else "Dados sintéticos"
+)
+if READ_ONLY:
+    texto_status_banco = f"Somente leitura · {texto_status_banco}"
 
 st.html(
     f"""
@@ -424,7 +689,7 @@ st.html(
         </div>
         <div class="meta">
             <span class="demo-chip">Portfólio</span>
-            <div class="status-chip"><span class="dot"></span> {'Dados sintéticos · leitura' if READ_ONLY else 'Dados sintéticos'}</div>
+            <div class="status-chip"><span class="dot"></span> {escape(texto_status_banco)}</div>
             <div class="user-chip">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                     <circle cx="12" cy="8" r="3.5"/><path d="M5 20c.7-3.5 3.1-5.2 7-5.2s6.3 1.7 7 5.2"/>
@@ -436,26 +701,25 @@ st.html(
     """
 )
 
-opcoes_navegacao = ("Transferências", "Transferência de Pontas", "Auditoria")
+is_admin = st.session_state["tipo_acesso"] == "admin"
+opcoes_navegacao = (
+    ["Transferências", "Transferência de Pontas", "Auditoria"]
+    if is_admin
+    else ["Transferências", "Auditoria"]
+)
 if st.session_state.get("nav_principal") not in (None, *opcoes_navegacao):
-    st.session_state.pop("nav_principal")
+    st.session_state.pop("nav_principal", None)
 
 aba = st.segmented_control(
     "nav",
-    options=list(opcoes_navegacao),
+    options=opcoes_navegacao,
     default="Transferências",
     label_visibility="collapsed",
     key="nav_principal",
 )
 
-df_aud_quick = auditar_sugestoes(df_sugestoes, df_reais, df_produtos)
-pend_count = (
-    len(df_aud_quick[df_aud_quick["Status_Auditoria"] == "PENDENTE"])
-    if not df_aud_quick.empty
-    else 0
-)
 
-if aba == "Transferências":
+def cabecalho_transferencias() -> None:
     st.html(
         """
         <div class="page-intro">
@@ -476,13 +740,16 @@ if aba == "Transferências":
         if st.session_state.pop("mostrar_dialogo_confirmacao", False):
             dialog_resultado_solicitacao(confirmacao)
 
+    resumo_aud = resumir_pendencias_auditoria(df_sugestoes, df_reais)
+    fmt_int = lambda v: f"{v:,}".replace(",", ".")
+
     st.html(
         f"""
         <div class="kpi-grid">
             <div class="kpi-card">
                 <div class="label">Total de SKUs</div>
                 <div class="value">{len(df_produtos)}</div>
-                <div class="delta">{df_produtos["Secao"].nunique()} departamentos</div>
+                <div class="delta">{len(opcoes_produtos("Secao"))} departamentos</div>
             </div>
             <div class="kpi-card">
                 <div class="label">Filiais</div>
@@ -491,70 +758,200 @@ if aba == "Transferências":
             </div>
             <div class="kpi-card">
                 <div class="label">Solicitações registradas</div>
-                <div class="value">{len(df_sugestoes)}</div>
-                <div class="delta">Últimos 30 dias</div>
+                <div class="value">{fmt_int(resumo_aud["tot_linhas"])}</div>
+                <div class="delta">{fmt_int(resumo_aud["tot_linhas"])} itens ({fmt_int(resumo_aud["tot_pecas"])} peças) · últimos 30 dias</div>
             </div>
             <div class="kpi-card">
                 <div class="label">Solicitações pendentes</div>
-                <div class="value">{pend_count}</div>
+                <div class="value">{fmt_int(resumo_aud["pend_linhas"])}</div>
+                <div class="delta">{fmt_int(resumo_aud["pend_linhas"])} itens ({fmt_int(resumo_aud["pend_pecas"])} peças) · últimos 30 dias</div>
             </div>
         </div>
         """
     )
 
+
+@st.fragment
+def painel_transferencias() -> None:
+    _renovar_atividade_sessao()
     st.html('<div class="section-title">Filtros</div>')
 
     with st.expander("Filtros avançados"):
-        setores = sorted(df_produtos["Secao"].dropna().astype(str).unique().tolist())
+        setores = opcoes_produtos("Secao")
         setor = st.selectbox("Setor", ["Todos"] + setores, key="filtro_setor_catalogo")
-        base_setor = df_produtos if setor == "Todos" else df_produtos[df_produtos["Secao"] == setor]
         cf1, cf2, cf3 = st.columns(3)
         with cf1:
             categoria = st.selectbox(
                 "Categoria",
-                ["Todas"] + sorted(base_setor["Categoria"].dropna().astype(str).unique()),
+                ["Todas"] + opcoes_produtos("Categoria", setor),
                 key="filtro_categoria_catalogo",
             )
         with cf2:
             subgrupo = st.selectbox(
                 "Subgrupo",
-                ["Todos"] + sorted(base_setor["Subgrupo"].dropna().astype(str).unique()),
+                ["Todos"] + opcoes_produtos("Subgrupo", setor),
                 key="filtro_subgrupo_catalogo",
             )
         with cf3:
             marca = st.selectbox(
                 "Marca",
-                ["Todas"] + sorted(base_setor["Marca"].dropna().astype(str).unique()),
+                ["Todas"] + opcoes_produtos("Marca", setor),
                 key="filtro_marca_catalogo",
             )
+
+    if "modelos_selecionados" not in st.session_state:
+        st.session_state["modelos_selecionados"] = []
 
     col_busca, col_pesquisar, col_limpar = st.columns([3, 1, 1], vertical_alignment="bottom")
     with col_busca:
         termo = st.text_input(
             "Busca",
-            placeholder="Busque por código pai, SKU ou nome do produto",
+            placeholder="Digite o código pai, SKU, produto ou cole múltiplos códigos...",
+            max_chars=2000,
             label_visibility="collapsed",
             key="busca_catalogo",
         )
     with col_pesquisar:
         pesquisar = st.button("Pesquisar", type="primary", icon=":material/search:", width="stretch")
     with col_limpar:
-        limpar = st.button("Limpar resultado", icon=":material/filter_alt_off:", width="stretch")
+        st.button(
+            "Limpar resultado",
+            icon=":material/filter_alt_off:",
+            width="stretch",
+            on_click=limpar_busca_catalogo,
+        )
 
-    filtros_atuais = (setor, categoria, marca, subgrupo, termo)
-    if st.session_state.get("filtros_pesquisados") != filtros_atuais:
-        st.session_state["df_catalogo"] = pd.DataFrame()
-        st.session_state["filtros_pesquisados"] = None
-        st.session_state["chave_editor"] += 1
-    if limpar:
-        st.session_state["df_catalogo"] = pd.DataFrame()
-        st.session_state["chave_editor"] += 1
+    st.html(
+        """
+        <style>
+        div[data-testid="stHtml"]:has(#live-search-script) {
+            display: none !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            height: 0 !important;
+        }
+        </style>
+        <script id="live-search-script">
+        (function() {
+            function bindLiveSearch() {
+                const input = document.querySelector('input[aria-label="Busca"]');
+                if (!input || input.dataset.liveSearchBound === "true") return;
+                input.dataset.liveSearchBound = "true";
+
+                let debounceTimer = null;
+                let lastDispatched = input.value.trim();
+
+                input.addEventListener('input', () => {
+                    clearTimeout(debounceTimer);
+                    const current = input.value.trim();
+                    if (current.length >= 3 && current !== lastDispatched) {
+                        debounceTimer = setTimeout(() => {
+                            lastDispatched = current;
+                            const evEnter = new KeyboardEvent('keydown', {
+                                key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+                            });
+                            const evKeyPress = new KeyboardEvent('keypress', {
+                                key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+                            });
+                            input.dispatchEvent(evEnter);
+                            input.dispatchEvent(evKeyPress);
+                            input.blur();
+                            input.focus();
+                        }, 400);
+                    }
+                });
+            }
+
+            bindLiveSearch();
+            if (!window._liveSearchObserver) {
+                window._liveSearchObserver = new MutationObserver(() => bindLiveSearch());
+                window._liveSearchObserver.observe(document.body, { childList: true, subtree: true });
+            }
+        })();
+        </script>
+        """,
+        unsafe_allow_javascript=True,
+    )
+
+    termo_digitado = st.session_state.get("busca_catalogo", "").strip()
+    ja_sel = {item["codigo"] for item in st.session_state["modelos_selecionados"]}
+
+    if len(termo_digitado) >= 3:
+        sugestoes_cat = buscar_sugestoes_catalogo(
+            termo_digitado, max_sugestoes=5, ja_selecionados=ja_sel
+        )
+        if sugestoes_cat:
+            with st.container(border=True):
+                st.caption("Sugestões encontradas (clique em Adicionar para acumular na pesquisa):")
+                for idx, sug in enumerate(sugestoes_cat):
+                    c_sug_info, c_sug_btn = st.columns([4.5, 1.3], vertical_alignment="center")
+                    with c_sug_info:
+                        st.markdown(
+                            f"**{sug['codigo']}** — {sug['descricao']} "
+                            + (f"*(Marca: {sug['marca']})*" if sug["marca"] else "")
+                        )
+                    with c_sug_btn:
+                        st.button(
+                            "Adicionar",
+                            key=f"btn_add_sug_{sug['codigo']}_{idx}",
+                            icon=":material/add_circle:",
+                            width="stretch",
+                            on_click=adicionar_modelo_catalogo,
+                            args=(sug["codigo"], sug["label"]),
+                        )
+
+    if st.session_state["modelos_selecionados"]:
+        col_lbl, _, col_clr = st.columns([3, 1, 1], vertical_alignment="center")
+        with col_lbl:
+            st.caption(f"**{len(st.session_state['modelos_selecionados'])} produto(s) na lista para pesquisa:**")
+        with col_clr:
+            st.button(
+                "Limpar lista",
+                icon=":material/close:",
+                key="btn_limpar_sel_modelos",
+                width="stretch",
+                on_click=limpar_selecao_modelos,
+            )
+
+        opcoes_chips = [item["label"] for item in st.session_state["modelos_selecionados"]]
+        restantes = st.pills(
+            "Itens selecionados",
+            options=opcoes_chips,
+            default=opcoes_chips,
+            selection_mode="multi",
+            label_visibility="collapsed",
+            key="pills_modelos_catalogo",
+        )
+        if restantes is not None and set(restantes) != set(opcoes_chips):
+            st.session_state["modelos_selecionados"] = [
+                item for item in st.session_state["modelos_selecionados"] if item["label"] in restantes
+            ]
+            st.session_state.pop("pills_modelos_catalogo", None)
+            st.rerun(scope="fragment")
+
+    codigos_acumulados = [item["codigo"] for item in st.session_state["modelos_selecionados"]]
+
     if pesquisar:
+        termo_atual = termo.strip()
+        termo_busca_final = list(codigos_acumulados)
+        if termo_atual:
+            tokens_digitados = [t.strip() for t in re.split(r"[\s,;\n]+", termo_atual) if t.strip()]
+            for tok in tokens_digitados:
+                if tok not in termo_busca_final:
+                    termo_busca_final.append(tok)
+
+        termo_param = termo_busca_final if termo_busca_final else ""
         with st.spinner("Consultando estoque atual..."):
             st.session_state["df_catalogo"] = buscar_grade_unificada(
-                setor, categoria, marca, subgrupo, termo.strip()
+                setor, categoria, marca, subgrupo, termo_param
             )
-        st.session_state["filtros_pesquisados"] = filtros_atuais
+        st.session_state["filtros_pesquisados"] = (
+            setor,
+            categoria,
+            marca,
+            subgrupo,
+            tuple(sorted(termo_busca_final if termo_busca_final else [termo_atual])),
+        )
         st.session_state["chave_editor"] += 1
 
     df_cat = st.session_state["df_catalogo"].copy()
@@ -770,7 +1167,6 @@ if aba == "Transferências":
                 )
             else:
                 st.divider()
-
                 df_tmp = pd.DataFrame(sugestoes)
                 fluxos = (
                     df_tmp.groupby(["Filial_Origem_ID", "Filial_Destino_ID"])["Quantidade"]
@@ -780,8 +1176,8 @@ if aba == "Transferências":
 
                 cards_html = ""
                 for _, r in fluxos.iterrows():
-                    o = MAPA_NOMES_FILIAIS.get(r["Filial_Origem_ID"], f"Loja {r['Filial_Origem_ID']}")
-                    d = MAPA_NOMES_FILIAIS.get(r["Filial_Destino_ID"], f"Loja {r['Filial_Destino_ID']}")
+                    o = escape(str(MAPA_NOMES_FILIAIS.get(r["Filial_Origem_ID"], f"Loja {r['Filial_Origem_ID']}")))
+                    d = escape(str(MAPA_NOMES_FILIAIS.get(r["Filial_Destino_ID"], f"Loja {r['Filial_Destino_ID']}")))
                     cards_html += f"""
                     <div class="flow-card">
                         <span class="node">{o}</span>
@@ -808,7 +1204,10 @@ if aba == "Transferências":
                     ):
                         registrar_solicitacoes(sugestoes)
 
-elif aba == "Transferência de Pontas":
+
+@st.fragment
+def painel_pontas() -> None:
+    _renovar_atividade_sessao()
     st.html(
         """
         <div class="page-intro">
@@ -824,47 +1223,36 @@ elif aba == "Transferência de Pontas":
     with st.container(border=True):
         c1, c2, c3 = st.columns(3)
         with c1:
-            sec_p = st.selectbox(
-                "Setor",
-                ["Todos"] + sorted(df_produtos["Secao"].dropna().unique().tolist()),
-                key="san_sec",
-            )
+            sec_p = st.selectbox("Setor", ["Todos"] + opcoes_produtos("Secao"), key="san_sec")
         with c2:
-            cat_p = st.selectbox(
-                "Categoria",
-                ["Todas"] + sorted(df_produtos["Categoria"].dropna().unique().tolist()),
-                key="san_cat",
-            )
+            cat_p = st.selectbox("Categoria", ["Todas"] + opcoes_produtos("Categoria"), key="san_cat")
         with c3:
-            mar_p = st.selectbox(
-                "Marca",
-                ["Todas"] + sorted(df_produtos["Marca"].dropna().unique().tolist()),
-                key="san_mar",
-            )
+            mar_p = st.selectbox("Marca", ["Todas"] + opcoes_produtos("Marca"), key="san_mar")
 
         if st.button("Buscar pontas de grade", type="primary", icon=":material/radar:", width="stretch"):
             with st.spinner("Buscando pontas no estoque..."):
-                df_alvo = df_produtos.copy()
+                mascara = pd.Series(True, index=df_produtos.index)
                 if sec_p != "Todos":
-                    df_alvo = df_alvo[df_alvo["Secao"] == sec_p]
+                    mascara &= df_produtos["Secao"] == sec_p
                 if cat_p != "Todas":
-                    df_alvo = df_alvo[df_alvo["Categoria"] == cat_p]
+                    mascara &= df_produtos["Categoria"] == cat_p
                 if mar_p != "Todas":
-                    df_alvo = df_alvo[df_alvo["Marca"] == mar_p]
-                st.session_state["sugestoes_pontas_temp"] = calcular_concentracao_pontas(
-                    df_alvo["SKU"].tolist()
-                )
+                    mascara &= df_produtos["Marca"] == mar_p
+                skus_alvo = df_produtos.loc[mascara, "SKU"].tolist()
+                try:
+                    st.session_state["sugestoes_pontas_temp"] = calcular_concentracao_pontas(
+                        skus_alvo, token=st.session_state.get("auth_token")
+                    )
+                except PermissionError as erro_perm:
+                    st.error(str(erro_perm))
 
     if st.session_state.get("sugestoes_pontas_temp"):
         pontas = st.session_state["sugestoes_pontas_temp"]
-
         st.divider()
         st.markdown(f"{len(pontas)} transferências sugeridas entre as filiais.")
 
         df_pv = pd.DataFrame(pontas)
-        df_pv = df_pv.merge(
-            df_produtos[["SKU", "Desc_prod", "Cor", "Tamanho"]], on="SKU", how="left"
-        )
+        df_pv = df_pv.merge(df_produtos[["SKU", "Desc_prod", "Cor", "Tamanho"]], on="SKU", how="left")
         df_pv["Origem"] = df_pv["Filial_Origem_ID"].map(MAPA_NOMES_FILIAIS)
         df_pv["Destino"] = df_pv["Filial_Destino_ID"].map(MAPA_NOMES_FILIAIS)
 
@@ -885,124 +1273,22 @@ elif aba == "Transferência de Pontas":
         with c2:
             if st.button("Descartar", icon=":material/close:", width="stretch"):
                 st.session_state["sugestoes_pontas_temp"] = None
-                st.rerun()
+                st.rerun(scope="fragment")
 
+
+@st.fragment
+def painel_auditoria() -> None:
+    _renovar_atividade_sessao()
+    mostrar_auditoria()
+
+
+if aba == "Transferências":
+    cabecalho_transferencias()
+    painel_transferencias()
+elif aba == "Transferência de Pontas" and is_admin:
+    painel_pontas()
 elif aba == "Auditoria":
-    st.html(
-        """
-        <div class="page-intro">
-            <div class="eyebrow">03 / Acompanhamento</div>
-            <h2>Auditoria de transferências</h2>
-            <p>Compare as quantidades solicitadas com as transferências realizadas nos últimos 30 dias.</p>
-        </div>
-        """
-    )
-
-    df_auditado = df_aud_quick.copy()
-    if df_auditado.empty:
-        st.info("Nenhuma solicitação registrada nos últimos 30 dias.", icon=":material/info:")
-    else:
-        c_f1, c_f2, c_f3 = st.columns([1.2, 1.2, 2])
-        with c_f1:
-            setores_aud = ["Todos"] + sorted(
-                [str(x) for x in df_auditado["Secao"].dropna().unique() if x]
-            )
-            filtro_setor_aud = st.selectbox("Setor", setores_aud, key="aud_setor")
-        with c_f2:
-            status_opcoes = ["Todos", "PENDENTE", "CONCLUÍDA", "DIVERGENTE", "IGNORADO"]
-            filtro_status_aud = st.selectbox("Status", status_opcoes, key="aud_status")
-        with c_f3:
-            busca_aud = st.text_input(
-                "Buscar produto ou SKU",
-                placeholder="Digite o SKU, código pai ou descrição",
-                key="aud_busca",
-            )
-
-        if filtro_setor_aud != "Todos":
-            df_auditado = df_auditado[df_auditado["Secao"] == filtro_setor_aud]
-        if filtro_status_aud != "Todos":
-            df_auditado = df_auditado[df_auditado["Status_Auditoria"] == filtro_status_aud]
-        if busca_aud.strip():
-            termo_aud = busca_aud.strip()
-            df_auditado = df_auditado[
-                df_auditado["SKU"].astype(str).str.contains(termo_aud, case=False, regex=False)
-                | df_auditado["Desc_prod"].astype(str).str.contains(termo_aud, case=False, regex=False)
-            ]
-
-        total_solicitado = int(df_auditado["Quantidade_sugerida"].sum())
-        total_realizado = int(df_auditado["Qtd_realizada_Final"].sum())
-        df_pend_aud = df_auditado[df_auditado["Status_Auditoria"] == "PENDENTE"]
-        pecas_pendentes = int(df_pend_aud["Quantidade_sugerida"].sum())
-        df_div_aud = df_auditado[df_auditado["Status_Auditoria"] == "DIVERGENTE"]
-        pecas_divergentes = int(df_div_aud["Quantidade_sugerida"].sum())
-
-        if not df_pend_aud.empty:
-            gargalo_id = int(
-                df_pend_aud.groupby("Filial_origem_ID")["Quantidade_sugerida"].sum().idxmax()
-            )
-            nome_gargalo = MAPA_NOMES_FILIAIS.get(gargalo_id, f"Filial {gargalo_id}")
-        else:
-            nome_gargalo = "Nenhuma"
-
-        st.html(
-            f"""
-            <div class="kpi-grid">
-                <div class="kpi-card">
-                    <div class="label">Realizado / Solicitado</div>
-                    <div class="value">{total_realizado} / {total_solicitado}</div>
-                    <div class="delta">Peças no período filtrado</div>
-                </div>
-                <div class="kpi-card">
-                    <div class="label">Peças pendentes</div>
-                    <div class="value">{pecas_pendentes}</div>
-                    <div class="delta">Aguardando emissão</div>
-                </div>
-                <div class="kpi-card">
-                    <div class="label">Peças divergentes</div>
-                    <div class="value">{pecas_divergentes}</div>
-                    <div class="delta">Quantidade diferente da sugerida</div>
-                </div>
-                <div class="kpi-card">
-                    <div class="label">Maior pendência</div>
-                    <div class="value" style="font-size:1.25rem">{escape(str(nome_gargalo))}</div>
-                    <div class="delta">Filial de origem</div>
-                </div>
-            </div>
-            """
-        )
-
-        st.html('<div class="section-title">Solicitações auditadas</div>')
-        if df_auditado.empty:
-            st.info("Nenhum registro corresponde aos filtros selecionados.")
-        else:
-            df_exibir = df_auditado.copy()
-            df_exibir["Origem"] = df_exibir["Filial_origem_ID"].map(MAPA_NOMES_FILIAIS)
-            df_exibir["Destino"] = df_exibir["Filial_destino_ID"].map(MAPA_NOMES_FILIAIS)
-            colunas_aud = [
-                "Status_Auditoria",
-                "Data_sugestao",
-                "Origem",
-                "Destino",
-                "SKU",
-                "Desc_prod",
-                "Quantidade_sugerida",
-                "Qtd_realizada_Final",
-            ]
-            st.dataframe(
-                df_exibir[colunas_aud],
-                hide_index=True,
-                height=360,
-                column_config={
-                    "Status_Auditoria": st.column_config.TextColumn("Status", width="small"),
-                    "Data_sugestao": st.column_config.DatetimeColumn("Data", format="DD/MM/YYYY"),
-                    "Origem": st.column_config.TextColumn("Origem", width="medium"),
-                    "Destino": st.column_config.TextColumn("Destino", width="medium"),
-                    "SKU": st.column_config.TextColumn("SKU", width="medium"),
-                    "Desc_prod": st.column_config.TextColumn("Produto", width="large"),
-                    "Quantidade_sugerida": st.column_config.NumberColumn("Sugerido", format="%d"),
-                    "Qtd_realizada_Final": st.column_config.NumberColumn("Realizado", format="%d"),
-                },
-            )
+    painel_auditoria()
 
 with st.sidebar:
     st.caption("Sessão")
@@ -1020,9 +1306,13 @@ with st.sidebar:
     st.divider()
     with st.expander("Alterar minha senha"):
         with st.form("form_troca_voluntaria", enter_to_submit=False):
-            senha_atual = st.text_input("Senha atual", type="password")
-            nova_senha = st.text_input("Nova senha (mínimo 12 caracteres)", type="password")
-            confirmar = st.text_input("Confirme a nova senha", type="password")
+            senha_atual = st.text_input("Senha atual", type="password", max_chars=128)
+            nova_senha = st.text_input(
+                f"Nova senha (mínimo {MIN_SENHA_LEN} caracteres, letras e números)",
+                type="password",
+                max_chars=128,
+            )
+            confirmar = st.text_input("Confirme a nova senha", type="password", max_chars=128)
             salvar_senha = st.form_submit_button("Atualizar senha")
         if salvar_senha:
             if nova_senha != confirmar:
@@ -1042,20 +1332,92 @@ with st.sidebar:
                             st.session_state["usuario_id"], st.session_state["versao_senha"]
                         )
                         st.session_state["cookie_pending"] = True
+                        st.session_state.pop("_conta_cache", None)
                         st.success("Senha atualizada.")
                         st.rerun()
                     else:
                         st.error("Senha atual incorreta.")
-    if st.session_state["tipo_acesso"] == "admin":
 
-        @st.fragment(run_every="10s")
-        def mostrar_recuperacoes():
+    if is_admin:
+
+        @st.fragment(run_every="60s")
+        def painel_pendencias_admin():
+            admin_uid = st.session_state.get("usuario_id")
+            if not admin_uid:
+                return
+            try:
+                pendentes_cad = _listar_cadastros_pendentes(admin_uid)
+                erro_cad = False
+            except Exception:
+                pendentes_cad = []
+                erro_cad = True
+
+            if pendentes_cad and not st.session_state.get("_aviso_cadastros_exibido"):
+                st.session_state["_aviso_cadastros_exibido"] = True
+                st.toast(
+                    f"{len(pendentes_cad)} solicitação(ões) de cadastro aguardando aprovação na barra lateral.",
+                    icon=":material/person_add:",
+                )
+
+            titulo_exp = (
+                f"Solicitações de cadastro ({len(pendentes_cad)})"
+                if pendentes_cad
+                else "Solicitações de cadastro"
+            )
+            with st.expander(titulo_exp, expanded=bool(pendentes_cad)):
+                feedback = st.session_state.pop("cadastro_feedback", None)
+                if feedback:
+                    st.success(feedback)
+                if erro_cad:
+                    st.error("Não foi possível consultar as solicitações de cadastro.")
+                elif not pendentes_cad:
+                    st.caption("Nenhuma solicitação pendente.")
+                fuso_br = ZoneInfo("America/Sao_Paulo")
+                for sol_id, user_sol, nome_sol, dt_sol in pendentes_cad:
+                    dt_exib = dt_sol.astimezone(fuso_br) if getattr(dt_sol, "tzinfo", None) else dt_sol
+                    st.write(f"**{user_sol}** · {dt_exib:%d/%m/%Y %H:%M}")
+                    if nome_sol:
+                        st.caption(f"Solicitante: {nome_sol}")
+                    col_ap, col_rec = st.columns(2, gap="small")
+                    with col_ap:
+                        if st.button(
+                            "Aprovar", key=f"aprovar_cad_{sol_id}", type="primary", width="stretch"
+                        ):
+                            try:
+                                aprovado = aprovar_cadastro(sol_id, admin_uid)
+                            except (ValueError, PermissionError) as erro:
+                                st.error(str(erro))
+                            except Exception:
+                                st.error("Não foi possível aprovar o cadastro.")
+                            else:
+                                _listar_cadastros_pendentes.clear()
+                                if aprovado:
+                                    st.session_state["cadastro_feedback"] = f"Acesso de {aprovado} aprovado!"
+                                    st.rerun(scope="fragment")
+                                else:
+                                    st.info("Essa solicitação já foi analisada.")
+                    with col_rec:
+                        if st.button("Recusar", key=f"recusar_cad_{sol_id}", width="stretch"):
+                            try:
+                                recusado = recusar_cadastro(sol_id, admin_uid)
+                            except PermissionError as erro_perm:
+                                st.error(str(erro_perm))
+                            except Exception:
+                                st.error("Não foi possível recusar o cadastro.")
+                            else:
+                                _listar_cadastros_pendentes.clear()
+                                if recusado:
+                                    st.session_state["cadastro_feedback"] = f"Solicitação de {recusado} recusada."
+                                    st.rerun(scope="fragment")
+                                else:
+                                    st.info("Essa solicitação já foi analisada.")
+
             with st.expander("Pedidos de recuperação"):
                 cancelada = st.session_state.pop("recuperacao_cancelada", None)
                 if cancelada:
                     st.success(f"Solicitação de {cancelada} cancelada.")
                 try:
-                    pedidos = recuperacoes_pendentes()
+                    pedidos = _listar_recuperacoes_pendentes(admin_uid)
                 except Exception:
                     st.error("Não foi possível consultar os pedidos.")
                     pedidos = []
@@ -1071,12 +1433,11 @@ with st.sidebar:
                                 "Gerar senha temporária", key=f"reset_{pedido_id}", width="stretch"
                             ):
                                 try:
-                                    temporaria = emitir_senha_temporaria(
-                                        pedido_id, st.session_state["usuario_id"]
-                                    )
+                                    temporaria = emitir_senha_temporaria(pedido_id, admin_uid)
                                 except Exception:
                                     st.error("Não foi possível atender o pedido.")
                                 else:
+                                    _listar_recuperacoes_pendentes.clear()
                                     if temporaria:
                                         st.session_state["senha_temporaria_exibida"] = (
                                             usuario_pedido,
@@ -1090,12 +1451,11 @@ with st.sidebar:
                                 "Excluir solicitação", key=f"cancelar_{pedido_id}", width="stretch"
                             ):
                                 try:
-                                    cancelado = cancelar_recuperacao(
-                                        pedido_id, st.session_state["usuario_id"]
-                                    )
+                                    cancelado = cancelar_recuperacao(pedido_id, admin_uid)
                                 except Exception:
                                     st.error("Não foi possível cancelar a solicitação.")
                                 else:
+                                    _listar_recuperacoes_pendentes.clear()
                                     if cancelado:
                                         st.session_state["recuperacao_cancelada"] = usuario_pedido
                                         st.rerun(scope="fragment")
@@ -1112,7 +1472,8 @@ with st.sidebar:
                         del st.session_state["senha_temporaria_exibida"]
                         st.rerun(scope="fragment")
 
-        mostrar_recuperacoes()
+        painel_pendencias_admin()
+
         with st.expander("Baixar relatorio"):
             hoje = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
             data_inicial = st.date_input(
@@ -1139,7 +1500,6 @@ with st.sidebar:
                     data_inicial,
                     data_final,
                     st.session_state["auth_token"],
-                    df_kpis_base,
                     df_filiais,
                 ),
                 file_name=f"Remanejamento_{data_inicial:%d-%m-%Y}_a_{data_final:%d-%m-%Y}.xlsx",
@@ -1152,8 +1512,7 @@ with st.sidebar:
             )
     st.divider()
     if st.button("Desconectar", icon=":material/logout:", width="stretch"):
-        revogar_sessao(st.session_state["auth_token"])
-        st.session_state.clear()
+        _encerrar_sessao_segura()
         st.rerun()
 
 
@@ -1197,6 +1556,8 @@ def mostrar_guia():
                 st.error("Não foi possível salvar que você viu o guia. Tente novamente.")
             else:
                 st.session_state["guia_etapa"] = 0
+                st.session_state.pop("_conta_cache", None)
+                st.session_state["_ultima_validacao_ts"] = 0.0
                 st.rerun()
 
 

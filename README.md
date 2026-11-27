@@ -1,6 +1,6 @@
 # Remanejamento de estoque entre filiais
 
-Aplicação em Python e Streamlit para planejar transferências de mercadorias, recompor grades quebradas e auditar a execução entre lojas. Esta versão utiliza SQLite e uma massa de dados sintética para execução local sem dependência de infraestrutura externa.
+Aplicação em Python e Streamlit para planejar transferências de mercadorias, recompor grades quebradas e auditar a execução entre lojas. Esta versão de portfólio utiliza SQLite e uma massa de dados sintética para execução local ou em nuvem sem dependência de infraestrutura externa.
 
 ## Problema operacional
 
@@ -15,28 +15,33 @@ Quando o remanejamento depende de planilhas avulsas, o comprador gasta horas cru
 O fluxo de trabalho está organizado em uma tela de autenticação e três módulos operacionais:
 
 ### Acesso e autenticação
-Controle de sessão com perfis distintos (`Admin` e `Compras`), recuperação de senha e botões de acesso rápido com 1 clique para explorar o ambiente de demonstração sem digitar credenciais.
+Controle de sessão com perfis distintos (`Admin` e `Compras`), solicitação de cadastro com aprovação obrigatória por administrador, recuperação de senha com senha temporária, throttling progressivo contra força bruta e botões de acesso rápido com 1 clique para explorar o ambiente de demonstração sem digitar credenciais.
 
 ![Tela de login](midia_demonstracao/01_tela_login.png)
 
 ### 01. Planejamento de transferências
-Visão consolidada do catálogo com indicadores da rede, filtros por departamento/marca e consulta de saldo por filial para simular transferências manuais, por concentração ou por distribuição cadenciada.
+Visão consolidada do catálogo com indicadores da rede, filtros avançados por setor/categoria/subgrupo/marca, busca inteligente com sugestões ao vivo, seleção acumulada de múltiplos modelos/SKUs em chips (`st.pills`) e consulta de saldo por filial para simular transferências manuais, por concentração ou por distribuição cadenciada.
 
 ![Aba Transferências](midia_demonstracao/03_aba_transferencias_inicial.png)
 
-### 02. Transferência de pontas de grade
-Varredura automática de modelos que ficaram com grade incompleta nas lojas (até dois tamanhos e três peças disponíveis), sugerindo a filial de destino com base no maior giro dos últimos 60 dias.
+### 02. Transferência de pontas de grade (Admin)
+Módulo restrito ao perfil administrador para varredura automática de modelos que ficaram com grade incompleta nas lojas (até dois tamanhos e três peças disponíveis), sugerindo a filial de destino com base no maior giro dos últimos 60 dias.
 
 ![Aba Transferência de Pontas](midia_demonstracao/08_aba_transferencia_pontas.png)
 
 ### 03. Auditoria de execução
-Acompanhamento das solicitações registradas nos últimos 30 dias em comparação com as transferências efetivamente emitidas, destacando volumes pendentes, divergências de quantidade e a filial com maior acúmulo de pendências.
+Painel analítico completo para acompanhar solicitações comparadas às transferências fiscais emitidas na janela de `-2` a `+10` dias:
+- **6 indicadores executivos:** `Qtd Solicitada`, `Qtd Atendida`, `Qtd Pendente`, `% Realizado`, `Leadtime Médio` e média semanal (`Por Semana`).
+- **Rankings de Lojas (Altair):** lojas que mais atenderam (`%`), maiores pendências e maiores recebedoras.
+- **Evolução Mensal (Altair eixo duplo):** volume solicitado vs. atendido e curva de `% Atendimento`.
+- **Desempenho Mercadológico:** alternância por `Setor`, `Categoria` e `Subgrupo` com gráfico empilhado e tabela consolidada.
+- **Base de Dados Detalhada:** busca interna, badges de status (`Realizado`, `Parcial`, `Não Realizado`), número da NF, leadtime e paginação vetorizada (50 registros por página).
 
 ![Aba Auditoria](midia_demonstracao/09_aba_auditoria.png)
 
 ## Motor analítico e regras de decisão
 
-O módulo `calculos.py` implementa três estratégias de movimentação e uma rotina de conciliação:
+Os módulos `calculos.py` e `auditoria.py` implementam três estratégias de movimentação e a conciliação de auditoria:
 
 ### 1. Distribuição cadenciada por cobertura (`calcular_distribuicao_cadenciada`)
 
@@ -56,37 +61,34 @@ Identifica produtos de grade (mesmo modelo pai e cor com múltiplos tamanhos) qu
 
 Recolhe o saldo disponível de uma filial específica ou de toda a rede para uma loja destino escolhida pelo comprador, útil em ações promocionais, liquidações ou fechamento de coleção.
 
-### 4. Auditoria de execução (`auditar_sugestoes`)
+### 4. Conciliação e auditoria de execução (`conciliar_solicitacoes` / `auditar_sugestoes`)
 
-Cruza as solicitações gravadas (`solicitacoes`) com as transferências emitidas (`realizadas`) usando a chave composta `(SKU, Filial_origem_ID, Filial_destino_ID)`. Considera válidas as emissões ocorridas a partir de duas horas antes do registro da sugestão e classifica cada item em:
-- `CONCLUÍDA`: emissão encontrada com quantidade realizada igual à sugerida.
-- `DIVERGENTE`: emissão encontrada com quantidade diferente da solicitada.
-- `PENDENTE`: sem emissão registrada dentro do prazo operacional de 10 dias.
-- `IGNORADO`: solicitação sem emissão após mais de 10 dias corridos.
+Cruza as solicitações gravadas (`solicitacoes`) com as transferências emitidas (`realizadas`) usando a chave composta `(SKU, Filial_origem_ID, Filial_destino_ID)` na janela operacional de `-2` a `+10` dias, classificando o atendimento em `Realizado`, `Transferido Parcialmente` ou `Não Realizado`, além de apurar o leadtime em dias até a emissão da NF.
 
 ## Estrutura do projeto
 
 ```text
 .
-├── app.py                      # Interface Streamlit (planejamento, pontas, auditoria e barra lateral)
+├── app.py                      # Interface Streamlit com isolamento por @st.fragment e barra lateral Admin
+├── auditoria.py                # Painel analítico de auditoria, rankings, evolução mensal, mercadológico e tabela paginada
 ├── calculos.py                 # Algoritmos de distribuição, concentração, pontas de grade e auditoria
-├── real_data.py                # Consultas locais, validação de gravação e geração de relatório Excel
-├── dados_demo.py               # Geração determinística de produtos, saldos, vendas de 60d e histórico
-├── banco_local.py              # Conexão e criação de tabelas no SQLite (dados/portfolio.sqlite3)
-├── auth.py                     # Cadastro, hash PBKDF2-HMAC-SHA256, bloqueio por falhas e sessões
-├── session_bridge.py           # Serviço HTTP local para cookie HttpOnly e controle de inatividade
+├── real_data.py                # Consultas locais, caches, busca multi-SKU, validação transacional e relatório Excel
+├── dados_demo.py               # Massa sintética determinística de catálogo, saldos, vendas 60d e histórico multi-mês
+├── banco_local.py              # Conexão e schema SQLite (usuarios, sessoes, solicitacoes_cadastro, recuperacoes, solicitacoes)
+├── auth.py                     # PBKDF2-HMAC-SHA256, throttling progressivo, aprovação de cadastros e sessões
+├── session_bridge.py           # Cookie same-origin via st.components.v2 (compatível com local e Streamlit Cloud)
 ├── guia.py                     # Etapas do guia interativo por perfil de acesso
 ├── antigravity.css             # Folha de estilos da interface
 ├── iniciar_portfolio.cmd       # Atalho de inicialização para Windows
-├── requirements.txt            # Dependências fixadas
+├── requirements.txt            # Dependências fixadas (Streamlit, Altair, Pandas, NumPy, XlsxWriter)
 ├── midia_demonstracao/         # Capturas de tela das abas principais utilizadas no README
 ├── tests/
-│   └── test_fluxos.py          # Testes automatizados de autenticação, cálculos, Excel e interface
+│   └── test_fluxos.py          # Testes automatizados de autenticação, cadastros, cálculos, auditoria, Excel e interface
 └── docs/
-    ├── ARQUITETURA.md          # Fluxo de execução e separação de camadas
+    ├── ARQUITETURA.md          # Fluxo de execução, fragments, caches e separação de camadas
     ├── ESTRUTURA.md            # Responsabilidades de cada módulo
-    ├── PUBLICACAO.md           # Cuidados para publicação e demonstração
-    └── SEGURANCA.md            # Controles de autenticação, sessão e exportação
+    ├── PUBLICACAO.md           # Cuidados para publicação local e em nuvem
+    └── SEGURANCA.md            # Controles de autenticação, sessão, autorização e exportação
 ```
 
 ## Como executar localmente
@@ -110,7 +112,7 @@ pip install -r requirements.txt
 streamlit run app.py --server.port 8504 --server.address 127.0.0.1
 ```
 
-Acesse `http://127.0.0.1:8504` no navegador. Na primeira execução, o aplicativo cria o banco `dados/portfolio.sqlite3` com as contas de demonstração e as solicitações iniciais.
+Acesse `http://127.0.0.1:8504` no navegador. Na primeira execução, o aplicativo cria o banco `dados/portfolio.sqlite3` com as contas de demonstração e o histórico multi-mês de solicitações.
 
 ## Contas de demonstração
 
@@ -118,18 +120,18 @@ Na tela de login, você pode usar os botões de acesso rápido de 1 clique ou in
 
 | Usuário | Senha inicial | Perfil | Recursos disponíveis |
 | --- | --- | --- | --- |
-| `ADMINDEMO` | `Portfolio2026!` | Administrador | Planejamento, pontas, auditoria, recuperação de senhas e exportação Excel |
-| `COMPRASDEMO` | `Portfolio2026!` | Compras | Planejamento, pontas, auditoria e gestão da própria senha |
+| `ADMINDEMO` | `Portfolio2026!` | Administrador | Planejamento, Pontas de Grade, Auditoria, aprovação de cadastros, recuperação de senhas e exportação Excel |
+| `COMPRASDEMO` | `Portfolio2026!` | Compras | Planejamento, Auditoria e gestão da própria senha |
 
 ## Roteiro rápido para avaliação
 
 1. Acesse com o botão `Entrar como Admin` na tela inicial e avance ou feche o guia de boas-vindas.
-2. Na aba `Transferências`, clique em `Pesquisar` (ou digite `91000001`) e marque os SKUs desejados.
+2. Na aba `Transferências`, digite `camiseta` ou `91000001` na busca para testar as sugestões ao vivo, adicione mais de um modelo à lista de chips e clique em `Pesquisar`.
 3. Alterne entre as estratégias `Concentrar`, `Manual` e `Distribuir` (para testar `Distribuir`, selecione o setor `08-PERFUMARIA` nos filtros avançados e pesquise novamente).
 4. Clique em `Revisar transferências` ou `Solicitar diretamente` para gravar o pedido no SQLite.
-5. Abra a aba `Transferência de Pontas` e clique em `Buscar pontas de grade` para listar os itens com grade quebrada e a loja destino calculada pelo giro.
-6. Abra a aba `Auditoria` para inspecionar os indicadores de peças realizadas versus solicitadas, filtrar por status (`PENDENTE`, `CONCLUÍDA`, `DIVERGENTE`) e identificar a filial com maior volume pendente.
-7. Na barra lateral esquerda, expanda `Baixar relatorio`, escolha o intervalo de datas e exporte a planilha `.xlsx` separada por filial de origem.
+5. Abra a aba `Transferência de Pontas` (exclusiva de `Admin`) e clique em `Buscar pontas de grade` para listar itens com grade quebrada e a loja destino calculada pelo giro.
+6. Abra a aba `Auditoria` para explorar os 6 KPIs, os rankings das 4 filiais, o gráfico de evolução mensal, o comparativo mercadológico (`Setor`/`Categoria`/`Subgrupo`) e a base detalhada com busca e paginação.
+7. Na barra lateral esquerda, expanda `Solicitações de cadastro`, `Pedidos de recuperação` e `Baixar relatorio` para testar a governança administrativa e a exportação `.xlsx` por filial de origem.
 
 ## Executar os testes automatizados
 
@@ -137,4 +139,4 @@ Na tela de login, você pode usar os botões de acesso rápido de 1 clique ou in
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-A suíte valida o cadastro e o bloqueio de login após 5 tentativas, a revogação de sessão na troca de senha, a expiração por ociosidade de 5 minutos, os cálculos de distribuição e pontas, o bloqueio de duplicatas na gravação, a proteção contra injeção de fórmulas no Excel e o fluxo completo de interface via `Streamlit AppTest`.
+A suíte valida cadastro com aprovação administrativa, política de senhas e throttling progressivo, revogação de sessão na troca de senha, expiração por ociosidade de 5 minutos, busca multi-SKU, restrição de Pontas a administradores, cálculos de distribuição/pontas, conciliação e gráficos da Auditoria, proteção contra Formula Injection (CWE-1236) no Excel e o fluxo completo de interface via `Streamlit AppTest`.

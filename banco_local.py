@@ -1,4 +1,4 @@
-"""Banco SQLite local para persistência de usuários, sessões e solicitações."""
+"""Banco SQLite local para persistência de usuários, sessões, cadastros e solicitações."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -11,7 +11,7 @@ DB_PATH = Path(__file__).resolve().parent / "dados" / "portfolio.sqlite3"
 
 @contextmanager
 def conectar() -> Iterator[sqlite3.Connection]:
-    DB_PATH.parent.mkdir(exist_ok=True)
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(DB_PATH, timeout=20)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
@@ -45,6 +45,16 @@ def preparar_schema() -> None:
                 usuario_id INTEGER REFERENCES usuarios(id),
                 versao_senha INTEGER NOT NULL,
                 atividade REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS solicitacoes_cadastro (
+                id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL,
+                nome_solicitante TEXT NOT NULL DEFAULT '',
+                senha_hash TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pendente',
+                criado_em TEXT NOT NULL,
+                analisado_em TEXT,
+                analisado_por INTEGER REFERENCES usuarios(id)
             );
             CREATE TABLE IF NOT EXISTS recuperacoes (
                 id INTEGER PRIMARY KEY,

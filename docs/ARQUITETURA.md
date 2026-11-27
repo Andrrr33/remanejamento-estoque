@@ -2,20 +2,22 @@
 
 ## Fluxo de execução e camadas
 
-A aplicação separa a interface Streamlit das regras de cálculo, persistência e autenticação:
+A aplicação separa a interface Streamlit (isolada por `@st.fragment`) das regras de cálculo, auditoria, persistência e autenticação:
 
 ```mermaid
 flowchart LR
-    U["Navegador do usuário"] -->|"HTTP local (8504)"| APP["app.py (Interface Streamlit)"]
-    U -->|"Cookie HttpOnly (8774)"| BRIDGE["session_bridge.py"]
-    APP --> AUTH["auth.py (Identidade e sessão)"]
-    APP --> DATA["real_data.py (Consultas e gravação)"]
-    APP --> CALC["calculos.py (Algoritmos de estoque)"]
+    U["Navegador do usuário"] -->|"HTTP / HTTPS"| APP["app.py (Interface Streamlit)"]
+    U -->|"Cookie Same-Origin (st.components.v2)"| BRIDGE["session_bridge.py"]
+    APP --> AUTH["auth.py (Identidade, throttling e sessão)"]
+    APP --> DATA["real_data.py (Consultas, caches e Excel)"]
+    APP --> AUD["auditoria.py (KPIs, Altair e base paginada)"]
+    DATA --> CALC["calculos.py (Algoritmos de estoque)"]
     CALC --> DEMO["dados_demo.py (Catálogo, saldos e vendas 60d)"]
     DATA --> DEMO
+    AUD --> DEMO
     DATA --> DB[("banco_local.py (SQLite)")]
+    AUD --> DB
     AUTH --> DB
-    BRIDGE --> AUTH
 ```
 
 ## Ciclo de uma solicitação de transferência
@@ -29,15 +31,15 @@ sequenceDiagram
     participant Auth as auth.py
     participant SQLite as portfolio.sqlite3
 
-    Usuario->>Tela: Filtra catálogo, seleciona SKUs e escolhe estratégia
+    Usuario->>Tela: Filtra catálogo (ou acumula múltiplos SKUs) e escolhe estratégia
     Tela->>Calculo: Calcula sugestões (Concentrar, Distribuir ou Pontas)
     Calculo-->>Tela: Lista de transferências sugeridas por origem e destino
     Usuario->>Tela: Confirma o registro do plano
     Tela->>Dados: gravar_novas_solicitacoes(sugestoes)
-    Dados->>Auth: exigir_usuario() valida token ativo e senha
+    Dados->>Auth: exigir_sessao_ativa() valida token ativo e perfil
     Auth-->>Dados: Conta autenticada
     Dados->>SQLite: BEGIN IMMEDIATE, confere duplicatas pendentes e grava
-    Dados-->>Tela: Quantidade registrada e quantidade ignorada
+    Dados-->>Tela: Quantidade registrada, ignorada e invalidação de caches
     Tela-->>Usuario: Exibe confirmação e atualiza indicadores
 ```
 
@@ -45,12 +47,12 @@ sequenceDiagram
 
 ### Persistência híbrida na demonstração
 
-O catálogo de produtos, os saldos de estoque e as vendas dos últimos 60 dias vêm de funções determinísticas em `dados_demo.py`. Assim, os cenários de excesso, ruptura e grade furada estão sempre prontos para teste. Já as contas de usuário, as sessões, os pedidos de recuperação de senha e as novas solicitações de transferência são gravados em `dados/portfolio.sqlite3` por `banco_local.py`.
+O catálogo de produtos, os saldos de estoque e as vendas dos últimos 60 dias vêm de funções determinísticas em `dados_demo.py`, garantindo cenários de excesso, ruptura, grade furada e histórico multi-mês prontos para avaliação. Já as contas de usuário, solicitações de cadastro pendentes, sessões, recuperações de senha e novas solicitações de transferência são persistidos em `dados/portfolio.sqlite3` por `banco_local.py`.
 
-### Validação de sessão no servidor em cada operação
+### Isolamento de renderização e caches
 
-O Streamlit pode reexecutar apenas um diálogo (`@st.dialog`) ou um fragmento (`@st.fragment`) sem rodar o topo do script principal. Por isso, `real_data.py` e `auth.py` chamam `exigir_usuario()` dentro de cada função que lê dados restritos, grava solicitações, emite senhas temporárias ou exporta o relatório Excel.
+As três abas principais (`painel_transferencias`, `painel_pontas`, `painel_auditoria`), o painel administrativo da barra lateral (`painel_pendencias_admin`) e os blocos internos da Auditoria (`renderizar_desempenho_mercadologico` e `renderizar_base_detalhada`) rodam em `@st.fragment`, evitando reexecuções desnecessárias da página inteira em interações locais. Consultas de catálogo, opções de filtros, planos calculados e indicadores de auditoria usam `@st.cache_data` e são invalidados automaticamente em `limpar_cache_dados()` após novas gravações.
 
-### Continuidade da sessão após recarregar a página
+### Continuidade da sessão sem porta paralela
 
-O módulo `session_bridge.py` inicia um servidor HTTP local na porta `8774` para gravar um cookie `HttpOnly` com `SameSite=Strict`. Quando o usuário recarrega a página com `F5`, `app.py` lê o cookie via `st.context.cookies` e restaura a sessão caso não tenha passado mais de 5 minutos sem interação. Se o aplicativo rodar em um ambiente de nuvem onde a porta secundária não esteja acessível ao navegador, a sessão continua funcionando normalmente em memória pelo `st.session_state`.
+O módulo `session_bridge.py` utiliza `st.components.v2` para gerenciar um cookie same-origin (`SameSite=Strict`, `Max-Age=300`, `Secure` sob HTTPS) diretamente no navegador, sem subir servidor HTTP secundário e sem disparar reruns durante rolagem ou digitação. Isso garante funcionamento consistente tanto em execução local quanto em nuvem (Streamlit Community Cloud).
